@@ -1,0 +1,6 @@
+# FourRoom Mini 2x2 Benchmark — Variant 1/4: Baseline H-JEPA (BatchNorm1d + SIGReg).
+defaults:
+- base/fourroom_mini
+- _self_
+
+output_model_name: fourroom_mini_hjepa_l2_baseline

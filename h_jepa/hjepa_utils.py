@@ -1,5 +1,8 @@
 import torch
+import torch.nn as nn
 from torch.nn import functional as F
+
+from loss import effective_rank
 
 
 def _loss_components(loss_cfg):
@@ -37,6 +40,58 @@ def _sigreg_module_name(component, level):
     if component == "embed":
         return f"sigreg_level{level}"
     return f"sigreg_{component}_level{level}"
+
+
+def _sadl_module_name(component, level):
+    if component == "embed":
+        return f"sadl_level{level}"
+    return f"sadl_{component}_level{level}"
+
+
+def _sadl_source_tensor(output, jepa, component: str, level: int, source: str = "auto"):
+    """Select the upstream encoder representation H for SADL / rank diagnostics.
+
+    source:
+      - 'auto': at level 1 uses pre-projector encoder output (or pre-projector
+        pixel encoder output when FusionEncoder uses an identity fusion head);
+        at level >= 2 uses pre-projector output if the level has a non-identity
+        projector, otherwise uses the aligned lower-level input stream Z_{l-1}.
+      - 'pre_proj': always use pre-projector output of this level's encoder.
+      - 'input': use aligned lower-level input stream Z_{l-1} (falls back to
+        pre_proj at level 1).
+    """
+    source = str(source).lower()
+    if source not in {"auto", "pre_proj", "input"}:
+        raise ValueError(f"Unsupported SADL source '{source}'; expected auto, pre_proj, or input")
+
+    if component == "pixel":
+        key = f"pre_proj_pixel_embed_{level}"
+        tensor = output.get(key)
+        return None if tensor is None else tensor.flatten(2)
+    if component == "proprio":
+        key = f"pre_proj_proprio_embed_{level}"
+        tensor = output.get(key)
+        return None if tensor is None else tensor.flatten(2)
+
+    # component == "embed"
+    projector = getattr(getattr(jepa, "encoder", None), "projector", None)
+    has_identity_projector = isinstance(projector, nn.Identity)
+
+    if source == "input" and level >= 2:
+        tensor = output.get(f"input_embed_{level}")
+        if tensor is not None:
+            return tensor.flatten(2)
+
+    if source == "auto":
+        if level >= 2 and has_identity_projector:
+            tensor = output.get(f"input_embed_{level}")
+            if tensor is not None:
+                return tensor.flatten(2)
+        if level == 1 and has_identity_projector and f"pre_proj_pixel_embed_{level}" in output:
+            return output[f"pre_proj_pixel_embed_{level}"].flatten(2)
+
+    tensor = output.get(f"pre_proj_embed_{level}")
+    return None if tensor is None else tensor.flatten(2)
 
 
 def _pred_component(pred, output, level, component):
@@ -96,6 +151,14 @@ def hjepa_forward(self, batch, stage, cfg, *, normalize_batch):
             output[f"dim_std_loss{level_suffix}"] = tgt_emb.std()
             output[f"dim_min_loss{level_suffix}"] = tgt_emb.min()
             output[f"dim_max_loss{level_suffix}"] = tgt_emb.max()
+            emb_erank, emb_cef = effective_rank(emb.flatten(2))
+            output[f"embed_eff_rank{level_suffix}"] = emb_erank
+            output[f"embed_centered_energy{level_suffix}"] = emb_cef
+            h_diag = _sadl_source_tensor(output, jepa, "embed", level, source="auto")
+            if h_diag is not None:
+                enc_erank, enc_cef = effective_rank(h_diag)
+                output[f"encoder_eff_rank{level_suffix}"] = enc_erank
+                output[f"encoder_centered_energy{level_suffix}"] = enc_cef
 
         level_loss = None
         for component, component_cfg in _loss_components(level_cfg.loss).items():
@@ -134,6 +197,8 @@ def hjepa_forward(self, batch, stage, cfg, *, normalize_batch):
                 output[_component_loss_key("pred", component, level_suffix)] = pred_loss
                 component_loss = _loss_term_weight(component_cfg, "pred") * pred_loss
 
+            sigreg = None
+            sigreg_loss = None
             if _loss_term_enabled(component_cfg, "sigreg"):
                 sigreg = getattr(self, _sigreg_module_name(component, level))
                 sigreg_loss = sigreg(component_emb.flatten(2).transpose(0, 1))
@@ -143,6 +208,37 @@ def hjepa_forward(self, batch, stage, cfg, *, normalize_batch):
                     weighted_sigreg_loss
                     if component_loss is None
                     else component_loss + weighted_sigreg_loss
+                )
+
+            if _loss_term_enabled(component_cfg, "sadl"):
+                sadl = getattr(self, _sadl_module_name(component, level))
+                sadl_source = str(component_cfg.sadl.get("source", "auto"))
+                h_src = _sadl_source_tensor(output, jepa, component, level, source=sadl_source)
+                if h_src is None:
+                    raise KeyError(
+                        f"SADL enabled for level {level} component '{component}', "
+                        f"but no upstream source tensor was found (source='{sadl_source}')."
+                    )
+                z_tgt = component_emb.flatten(2)
+                sadl_out = sadl(
+                    h_src,
+                    z_tgt,
+                    demand_loss=sigreg_loss,
+                    demand_regularizer=sigreg,
+                )
+                sadl_loss = sadl_out["loss"]
+                output[_component_loss_key("sadl", component, level_suffix)] = sadl_loss
+                comp_prefix = "" if component == "embed" else f"_{component}"
+                output[f"sadl_demand{comp_prefix}{level_suffix}"] = sadl_out["demand"]
+                output[f"sadl_supply{comp_prefix}{level_suffix}"] = sadl_out["supply"]
+                output[f"sadl_supply_exc{comp_prefix}{level_suffix}"] = sadl_out["supply_exc"]
+                output[f"sadl_supply_tr{comp_prefix}{level_suffix}"] = sadl_out["supply_tr"]
+                output[f"sadl_active{comp_prefix}{level_suffix}"] = sadl_out["active"]
+                weighted_sadl_loss = _loss_term_weight(component_cfg, "sadl") * sadl_loss
+                component_loss = (
+                    weighted_sadl_loss
+                    if component_loss is None
+                    else component_loss + weighted_sadl_loss
                 )
 
             if component_loss is None:
@@ -173,14 +269,23 @@ def hjepa_forward(self, batch, stage, cfg, *, normalize_batch):
 
     output["loss"] = total_loss
 
-    losses_dict = {f"{stage}/{k}": v.detach() for k, v in output.items() if "loss" in k}
+    losses_dict = {
+        f"{stage}/{k}": v.detach()
+        for k, v in output.items()
+        if torch.is_tensor(v)
+        and v.ndim == 0
+        and (
+            "loss" in k
+            or k.startswith(("encoder_", "embed_eff_rank", "embed_centered_energy", "sadl_"))
+        )
+    }
     self.log_dict(losses_dict, on_step=True, sync_dist=True)
 
     return output
 
 
 def create_world_model(cfg):
-    from loss import InverseDynamicsLoss, InverseDynamicsModel, SIGReg
+    from loss import InverseDynamicsLoss, InverseDynamicsModel, SADLoss, SIGReg
     from models.encoders.build_encoder import build_encoder
     from models.encoders.seq_encoder import SequenceEncoder, SequenceMLPEncoder
     from models.hjepa import HJEPA
@@ -343,13 +448,18 @@ def create_world_model(cfg):
     for level in range(1, int(cfg.num_levels) + 1):
         level_cfg = cfg[f"level{level}"]
         for component, component_cfg in _loss_components(level_cfg.loss).items():
-            if not _loss_term_enabled(component_cfg, "sigreg"):
-                continue
-            sigreg_cfg = component_cfg.sigreg
-            sigreg_kwargs = {
-                k: v for k, v in sigreg_cfg.items() if k not in {"enabled", "weight"}
-            }
-            losses[_sigreg_module_name(component, level)] = SIGReg(**sigreg_kwargs)
+            if _loss_term_enabled(component_cfg, "sigreg"):
+                sigreg_cfg = component_cfg.sigreg
+                sigreg_kwargs = {
+                    k: v for k, v in sigreg_cfg.items() if k not in {"enabled", "weight"}
+                }
+                losses[_sigreg_module_name(component, level)] = SIGReg(**sigreg_kwargs)
+            if _loss_term_enabled(component_cfg, "sadl"):
+                sadl_cfg = component_cfg.sadl
+                sadl_kwargs = {
+                    k: v for k, v in sadl_cfg.items() if k not in {"enabled", "weight", "source"}
+                }
+                losses[_sadl_module_name(component, level)] = SADLoss(**sadl_kwargs)
         if float(level_cfg.get("action_sigreg_coeff", 0.0)) > 0:
             losses[_sigreg_module_name("action", level)] = SIGReg()
 

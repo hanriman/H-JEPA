@@ -1,0 +1,19 @@
+# FourRoom Mini 2x2 Benchmark — Variant 2/4: H-JEPA + Hidden-Layer LayerNorm (no BatchNorm1d).
+defaults:
+- base/fourroom_mini
+- _self_
+
+output_model_name: fourroom_mini_hjepa_l2_ln
+
+level1:
+  encoder:
+    projector:
+      norm: layernorm
+  predictor:
+    projector:
+      norm: layernorm
+
+level2:
+  predictor:
+    projector:
+      norm: layernorm

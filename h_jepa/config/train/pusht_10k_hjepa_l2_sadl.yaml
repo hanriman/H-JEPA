@@ -1,0 +1,19 @@
+# Push-T 10k 2x2 Benchmark — Variant 3/4: H-JEPA + SADL (BatchNorm1d + SIGReg + SADL).
+# SADL is enabled at Level 1 (ViT CLS -> MLP projector) by default; override
+# `level2.loss.embed.sadl.enabled=true` to also enable SADL at Level 2 (Z_1 -> Z_2).
+defaults:
+- base/pusht_10k
+- _self_
+
+output_model_name: pusht_10k_hjepa_l2_sadl
+
+level1:
+  loss:
+    embed:
+      sadl:
+        enabled: true
+        weight: 0.01
+        ridge: 1.0e-3
+        snr: 9.0
+        demand_alpha: 0.5
+        source: auto

@@ -1,0 +1,108 @@
+# @package _global_
+# FourRoom Mini benchmark base config: shared across the 2x2 ablation matrix
+# (BatchNorm vs LayerNorm projector) x (SIGReg vs SIGReg + SADL).
+defaults:
+- fourroom
+- _self_
+
+data:
+  dataset:
+    name: fourroom_tp35_d1
+    val_name: fourroom_tp35_d1_val
+    subset_seed: ${seed}
+    total_transitions: 100000
+    val_total_transitions: 10000
+    level2:
+      frameskip: ${level2.stride}
+      window_size: ${level2.window_size}
+      num_steps: ${eval:'${level2.wm.history_size} + ${level2.wm.rollout_n}'}
+
+env: fourroom_mini
+num_levels: 2
+
+trainer:
+  max_epochs: 15
+
+planning_eval:
+  enabled: true
+  config_name: fourroom_mini_l2
+  output_subdir: planning_eval
+  run_on_train_end: true
+  every_n_epochs: 0
+
+final_probing_decoding_eval:
+  enabled: false
+
+level1:
+  encoder:
+    projector:
+      type: mlp
+      norm: batchnorm
+  predictor:
+    projector:
+      type: mlp
+      norm: batchnorm
+  loss:
+    embed:
+      sigreg:
+        enabled: true
+        weight: 0.18
+      sadl:
+        enabled: false
+        weight: 0.01
+        ridge: 1.0e-3
+        snr: 9.0
+        demand_alpha: 0.5
+        eps: 1.0e-6
+        source: auto
+
+level2:
+  lr: 1.0e-05
+  stride: 2
+  window_size: 1
+  wm:
+    history_size: 3
+    rollout_n: 1
+    rollout_loss_weight: 1.0
+    embed_dim: 192
+    use_proprio: false
+  encoder:
+    type: latent_mlp
+    input_dim: ${level1.wm.embed_dim}
+    hidden_dim: 384
+    final_ln: false
+    output_dim: ${level2.wm.embed_dim}
+    projector:
+      type: identity
+  action_encoder:
+    output_dim: 4
+    input_dim: ${level1.wm.embed_dim}
+    max_chunk: ${eval:'${data.dataset.level2.frameskip} + 1'}
+    queue_size: 4000
+  action_embed:
+    patch_embed: false
+    input_dim: ${level2.action_encoder.output_dim}
+  predictor:
+    depth: 4
+    heads: 8
+    mlp_dim: 1024
+    dim_head: 64
+    dropout: 0.1
+    emb_dropout: 0.0
+    hidden_dim: 192
+    projector:
+      type: mlp
+      norm: batchnorm
+  loss:
+    embed:
+      sigreg:
+        enabled: true
+        weight: 0.18
+      sadl:
+        enabled: false
+        weight: 0.01
+        ridge: 1.0e-3
+        snr: 9.0
+        demand_alpha: 0.5
+        eps: 1.0e-6
+        source: auto

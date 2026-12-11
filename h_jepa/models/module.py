@@ -22,12 +22,28 @@ def build_projector(projector_cfg, *, input_dim: int, output_dim: int) -> nn.Mod
     if projector_type == "layernorm":
         return nn.LayerNorm(output_dim)
 
-    if projector_type == "mlp":
+    if projector_type in {"mlp", "mlp_layernorm"}:
+        default_norm = "layernorm" if projector_type == "mlp_layernorm" else "batchnorm"
+        norm_name = str(projector_cfg.get("norm", default_norm)).lower()
+        norm_map = {
+            "batchnorm": nn.BatchNorm1d,
+            "batchnorm1d": nn.BatchNorm1d,
+            "bn": nn.BatchNorm1d,
+            "layernorm": nn.LayerNorm,
+            "ln": nn.LayerNorm,
+            "none": None,
+            "identity": None,
+        }
+        if norm_name not in norm_map:
+            raise ValueError(
+                f"Unsupported MLP projector norm '{projector_cfg.get('norm')}'"
+            )
+        hidden_dim = int(projector_cfg.get("hidden_dim", 2048))
         return MLP(
             input_dim=input_dim,
             output_dim=output_dim,
-            hidden_dim=2048,
-            norm_fn=nn.BatchNorm1d,
+            hidden_dim=hidden_dim,
+            norm_fn=norm_map[norm_name],
         )
 
     raise ValueError(f"Unsupported projector type '{projector_cfg.get('type')}'")

@@ -103,6 +103,10 @@ class HJEPA(nn.Module):
 			f"embed_{level}",
 			f"pixel_embed_{level}",
 			f"proprio_embed_{level}",
+			f"pre_proj_embed_{level}",
+			f"pre_proj_pixel_embed_{level}",
+			f"pre_proj_proprio_embed_{level}",
+			f"input_embed_{level}",
 			f"action_{level}",
 		}
 		ref_keys = [f"embed_{level}", f"action_{level}"]
@@ -187,7 +191,14 @@ class HJEPA(nn.Module):
 		level_out = self.jepas[0].encode(sparse_info, key=key)
 
 		seq_len = ref.size(1)
-		for output_name in ("embed", "pixel_embed", "proprio_embed"):
+		for output_name in (
+			"embed",
+			"pixel_embed",
+			"proprio_embed",
+			"pre_proj_embed",
+			"pre_proj_pixel_embed",
+			"pre_proj_proprio_embed",
+		):
 			sparse = level_out.get(f"{output_name}_0")
 			if sparse is None:
 				continue
@@ -217,6 +228,8 @@ class HJEPA(nn.Module):
 				or info_key.startswith("embed_")
 				or info_key.startswith("pixel_embed_")
 				or info_key.startswith("proprio_embed_")
+				or info_key.startswith("pre_proj_")
+				or info_key.startswith("input_embed_")
 				or info_key.startswith("proprio_input")
 			):
 				continue
@@ -264,7 +277,15 @@ class HJEPA(nn.Module):
 				chunk_temporal_inputs=True,
 			)
 			self._store_chunked_state_outputs(level_info, level_out, level)
-			for output_name in ("embed", "pixel_embed", "proprio_embed"):
+			for output_name in (
+				"embed",
+				"pixel_embed",
+				"proprio_embed",
+				"pre_proj_embed",
+				"pre_proj_pixel_embed",
+				"pre_proj_proprio_embed",
+				"input_embed",
+			):
 				if f"{output_name}_0" in level_out:
 					level_info[f"{output_name}_{level}"] = level_out[f"{output_name}_0"]
 			level_info[f"action_{level}"] = level_out["action_0"]

@@ -1,0 +1,6 @@
+# Push-T 10k 2x2 Benchmark — Variant 1/4: Baseline H-JEPA (BatchNorm1d + SIGReg).
+defaults:
+- base/pusht_10k
+- _self_
+
+output_model_name: pusht_10k_hjepa_l2_baseline

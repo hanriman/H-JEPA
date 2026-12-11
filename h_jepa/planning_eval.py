@@ -21,18 +21,25 @@ from data import (
 )
 from eval_config_utils import _build_policy_plan_config, _is_hierarchical_solver
 from hierarchical_solver import build_hierarchical_solver
+from ood_transforms import build_ood_visual_shift
 from utils import resolve_model_checkpoint_path
 
 
-def img_transform(cfg):
-    return transforms.Compose(
+def img_transform(cfg, ood_shift=None):
+    ops = [
+        transforms.ToImage(),
+        transforms.ToDtype(torch.float32, scale=True),
+    ]
+    ood_op = build_ood_visual_shift(ood_shift)
+    if ood_op is not None:
+        ops.append(ood_op)
+    ops.extend(
         [
-            transforms.ToImage(),
-            transforms.ToDtype(torch.float32, scale=True),
             transforms.Normalize(**IMAGENET_STATS),
             transforms.Resize(size=cfg.eval.img_size),
         ]
     )
+    return transforms.Compose(ops)
 
 
 def generation_provenance():
@@ -455,6 +462,7 @@ def _run_chunked_eval(
         ),
         "evaluation_time": sum(c["evaluation_time"] for c in chunks),
         "chunk_size": chunk_size,
+        "ood_shift": OmegaConf.to_container(cfg.eval.get("ood_shift", None), resolve=True),
     }
     (results_dir / "metrics.yaml").write_text(OmegaConf.to_yaml(metrics_to_save))
     print(metrics_to_save)
@@ -477,9 +485,15 @@ def run_planning_eval(
     cfg.world.max_episode_steps = 2 * cfg.eval.eval_budget
     world_cfg = OmegaConf.create(OmegaConf.to_container(cfg.world, resolve=True))
 
+    ood_cfg = cfg.eval.get("ood_shift", None)
+    ood_apply_to = str(ood_cfg.get("apply_to", "pixels")).lower() if ood_cfg else "pixels"
+    if ood_apply_to not in {"pixels", "goal", "both"}:
+        raise ValueError(
+            f"Unsupported eval.ood_shift.apply_to='{ood_apply_to}'; expected pixels, goal, or both"
+        )
     transform = {
-        "pixels": img_transform(cfg),
-        "goal": img_transform(cfg),
+        "pixels": img_transform(cfg, ood_shift=ood_cfg if ood_apply_to in {"pixels", "both"} else None),
+        "goal": img_transform(cfg, ood_shift=ood_cfg if ood_apply_to in {"goal", "both"} else None),
     }
 
     load_eval_trajs_path = cfg.get("load_eval_trajs_path", None)
@@ -564,6 +578,9 @@ def run_planning_eval(
 
     metrics_to_save = _serialize_metrics(metrics)
     metrics_to_save["evaluation_time"] = end_time - start_time
+    metrics_to_save["ood_shift"] = OmegaConf.to_container(
+        cfg.eval.get("ood_shift", None), resolve=True
+    )
 
     metrics_path = resolved_results_dir / "metrics.yaml"
     metrics_path.write_text(OmegaConf.to_yaml(metrics_to_save))

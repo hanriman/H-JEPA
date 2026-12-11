@@ -18,6 +18,7 @@ from hjepa_utils import create_world_model, hjepa_forward
 from utils import (
     ModelObjectCallBack,
     DebugArtifactCleanupCallback,
+    EpochMetricsSummaryCallback,
     PlanningEvalCallback,
     ResumeCheckpoint,
 )
@@ -303,6 +304,8 @@ def run(cfg):
         ),
     )
 
+    epoch_metrics_callback = EpochMetricsSummaryCallback(run_dir=run_dir)
+
     resume_file = run_dir / "lightning_resume" / "last.ckpt"
     resume_every = cfg.get("resume_every_n_steps", 2000)
     resume_callbacks = [ResumeCheckpoint(resume_file, resume_every)] if resume_every else []
@@ -314,6 +317,7 @@ def run(cfg):
         *resume_callbacks,
         debug_cleanup_callback,
         object_dump_callback,
+        epoch_metrics_callback,
         planning_eval_callback,
         final_probing_decoding_eval_callback,
         lr_callback,

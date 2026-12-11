@@ -1,3 +1,4 @@
+import json
 import logging
 import threading
 import torch
@@ -303,3 +304,78 @@ class PlanningEvalCallback(Callback):
         if trainer.is_global_zero:
             self._run_eval(trainer, pl_module, trainer.current_epoch + 1)
         trainer.strategy.barrier("planning_eval_final_end")
+
+
+class EpochMetricsSummaryCallback(Callback):
+    """Aggregate scalar batch outputs per epoch and append them to `epoch_metrics.jsonl`.
+
+    Records both train and validation epoch means (losses, effective rank,
+    centered energy fraction, SADL supply/demand diagnostics) for downstream
+    stability and collapse-rate benchmarking.
+    """
+
+    TRACKED_PREFIXES = ("encoder_", "embed_eff_rank", "embed_centered_energy", "sadl_")
+
+    def __init__(self, run_dir: str | Path, filename: str = "epoch_metrics.jsonl"):
+        super().__init__()
+        self.path = Path(run_dir) / filename
+        self._train_sums: dict[str, float] = {}
+        self._train_counts: dict[str, int] = {}
+        self._val_sums: dict[str, float] = {}
+        self._val_counts: dict[str, int] = {}
+        self._last_train_summary: dict[str, float] = {}
+
+    @classmethod
+    def _is_tracked(cls, key: str, value) -> bool:
+        if not (isinstance(value, (int, float)) or (torch.is_tensor(value) and value.ndim == 0)):
+            return False
+        return "loss" in key or key.startswith(cls.TRACKED_PREFIXES)
+
+    @staticmethod
+    def _accumulate(sums: dict[str, float], counts: dict[str, int], outputs) -> None:
+        if not isinstance(outputs, dict):
+            return
+        for key, value in outputs.items():
+            if not EpochMetricsSummaryCallback._is_tracked(key, value):
+                continue
+            scalar = float(value.detach().item()) if torch.is_tensor(value) else float(value)
+            sums[key] = sums.get(key, 0.0) + scalar
+            counts[key] = counts.get(key, 0) + 1
+
+    @staticmethod
+    def _finalize(sums: dict[str, float], counts: dict[str, int], prefix: str) -> dict[str, float]:
+        return {f"{prefix}/{k}": sums[k] / counts[k] for k in sorted(sums) if counts.get(k, 0) > 0}
+
+    def on_train_epoch_start(self, trainer, pl_module):
+        self._train_sums.clear()
+        self._train_counts.clear()
+
+    def on_train_batch_end(self, trainer, pl_module, outputs, batch, batch_idx):
+        self._accumulate(self._train_sums, self._train_counts, outputs)
+
+    def on_train_epoch_end(self, trainer, pl_module):
+        self._last_train_summary = self._finalize(self._train_sums, self._train_counts, "train")
+
+    def on_validation_epoch_start(self, trainer, pl_module):
+        self._val_sums.clear()
+        self._val_counts.clear()
+
+    def on_validation_batch_end(self, trainer, pl_module, outputs, batch, batch_idx, dataloader_idx=0):
+        if trainer.sanity_checking:
+            return
+        self._accumulate(self._val_sums, self._val_counts, outputs)
+
+    def on_validation_epoch_end(self, trainer, pl_module):
+        if trainer.sanity_checking or not trainer.is_global_zero:
+            return
+        train_summary = self._finalize(self._train_sums, self._train_counts, "train")
+        val_summary = self._finalize(self._val_sums, self._val_counts, "val")
+        record = {
+            "epoch": int(trainer.current_epoch) + 1,
+            "global_step": int(trainer.global_step),
+            **train_summary,
+            **val_summary,
+        }
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with open(self.path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(record, sort_keys=True) + "\n")
