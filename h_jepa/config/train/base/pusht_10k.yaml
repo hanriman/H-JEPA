@@ -17,6 +17,7 @@ data:
 
 env: pusht_10k
 num_levels: 2
+compile: none
 
 trainer:
   max_epochs: 5

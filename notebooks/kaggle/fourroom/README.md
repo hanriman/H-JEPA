@@ -22,3 +22,8 @@ Notebook: [`fourroom_mini_benchmark.ipynb`](fourroom_mini_benchmark.ipynb)
 - `ood_tint_bg`: Cool-tinted floor (`target_rgb=[0.6, 0.68, 0.78]`, live observations only)
 - `ood_brightness`: Global 0.70× luminance scaling
 - `ood_d3`: 3 active distractors at test time (models trained on 1 distractor)
+
+## Notes (`uv` & Speed)
+- Kaggle dependencies install via `uv pip install --system`.
+- `L4`/Ampere+ GPUs automatically use `bf16-mixed`, `torch.compile(mode="default")`, fused CUDA `AdamW`, and the fused Triton `SIGReg` kernel.
+- Run local unit tests with: `uv run --python 3.11 pytest h_jepa/tests/test_benchmark_components.py -v`

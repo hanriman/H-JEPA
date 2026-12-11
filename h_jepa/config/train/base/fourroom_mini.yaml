@@ -19,6 +19,7 @@ data:
 
 env: fourroom_mini
 num_levels: 2
+compile: none
 
 trainer:
   max_epochs: 15

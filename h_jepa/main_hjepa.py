@@ -21,6 +21,7 @@ from utils import (
     EpochMetricsSummaryCallback,
     PlanningEvalCallback,
     ResumeCheckpoint,
+    compile_hjepa_model,
 )
 from final_probing_decoding_eval import FinalProbingDecodingEvalCallback
 from data import (
@@ -84,6 +85,12 @@ class ResumableManager(spt.Manager):
 def _build_hjepa_optimizer_factory(model, cfg):
     optimizer_cfg = OmegaConf.to_container(cfg.optimizer, resolve=True)
     optimizer_cfg.pop("warmup_ratio", None)
+    if (
+        str(optimizer_cfg.get("type", "")).lower() == "adamw"
+        and torch.cuda.is_available()
+        and "fused" not in optimizer_cfg
+    ):
+        optimizer_cfg["fused"] = True
 
     def optimizer_factory(params):
         param_groups = []
@@ -103,8 +110,15 @@ def _build_hjepa_optimizer_factory(model, cfg):
             (group["name"], group["lr"], len(group["params"]))
             for group in param_groups
         ]
-        logging.info(f"HJEPA optimizer parameter groups: {rows}")
-        return spt.optim.create_optimizer(param_groups, optimizer_cfg)
+        logging.info(f"HJEPA optimizer parameter groups: {rows} (fused={optimizer_cfg.get('fused', False)})")
+        try:
+            return spt.optim.create_optimizer(param_groups, optimizer_cfg)
+        except (TypeError, RuntimeError) as exc:
+            if optimizer_cfg.get("fused"):
+                logging.warning(f"Fused AdamW unavailable ({exc}); falling back to standard AdamW.")
+                fallback_cfg = {k: v for k, v in optimizer_cfg.items() if k != "fused"}
+                return spt.optim.create_optimizer(param_groups, fallback_cfg)
+            raise
 
     return optimizer_factory
 
@@ -201,6 +215,9 @@ def run(cfg):
     normalizer_artifact = build_normalizer_artifact(cfg, train_dataset)
     world_model, losses = create_world_model(cfg)
     world_model.normalizer_artifact = normalizer_artifact
+    compile_mode = str(cfg.get("compile", "none") or "none").lower()
+    if compile_mode != "none":
+        compile_hjepa_model(world_model, mode=compile_mode)
     models = {
         "model": world_model,
     }

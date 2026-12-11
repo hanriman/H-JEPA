@@ -46,12 +46,16 @@ It is built on [LeWM](https://github.com/lucas-maes/le-wm) and
 
 ## 1) Installation
 
+Using [`uv`](https://docs.astral.sh/uv/) (recommended):
+
 ```bash
-git clone https://github.com/kevinghst/H-JEPA.git && cd H-JEPA
-conda create -n hjepa python=3.11.13 && conda activate hjepa
-pip install -e ".[train,env]" --extra-index-url https://download.pytorch.org/whl/cu128
+git clone https://github.com/hanriman/H-JEPA.git && cd H-JEPA
+uv venv --python 3.11.13 && source .venv/bin/activate
+uv pip install -e ".[train,env]" --extra-index-url https://download.pytorch.org/whl/cu128
 export HJEPA_HOME=/path/to/data   # datasets, expert policies and checkpoints live here
 ```
+
+For development/tests, install the `dev` group as well (`uv pip install --group dev -e ".[train,env]" --extra-index-url https://download.pytorch.org/whl/cu128`) and run `pytest h_jepa/tests/test_benchmark_components.py -v`.
 
 **Choose your workflow:**
 

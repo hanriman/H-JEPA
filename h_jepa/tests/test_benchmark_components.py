@@ -345,3 +345,72 @@ def test_hjepa_forward_all_variants(proj_norm, sadl_l1, sadl_l2):
     if sadl_l2:
         assert "train/sadl_loss_level2" in mod.logged
     out["loss"].backward()
+
+
+def test_sigreg_kernel_equivalence_and_analytic_backward():
+    """Verify fused_sigreg_epps_pulley forward/backward matches PyTorch reference."""
+    from loss import SIGReg
+    from sigreg_kernel import (
+        HAS_TRITON,
+        _sigreg_epps_pulley_analytic_backward,
+        _sigreg_epps_pulley_pytorch,
+        fused_sigreg_epps_pulley,
+    )
+
+    torch.manual_seed(7)
+    sigreg_ref = SIGReg(knots=17, num_proj=64, use_triton=False)
+    p = torch.randn(4, 16, 64, requires_grad=True)
+    p_ref = p.detach().clone().requires_grad_(True)
+
+    out_fused = fused_sigreg_epps_pulley(
+        p, sigreg_ref.t, sigreg_ref.weights, sigreg_ref.phi, use_triton=False, uniform_step=sigreg_ref.dt
+    )
+    out_ref = _sigreg_epps_pulley_pytorch(
+        p_ref.transpose(0, 1).reshape(16, 4 * 64), sigreg_ref.t, sigreg_ref.weights, sigreg_ref.phi
+    )
+    assert torch.allclose(out_fused, out_ref, atol=1e-6)
+    out_fused.backward()
+    out_ref.backward()
+    assert torch.allclose(p.grad, p_ref.grad, atol=1e-6)
+
+    # Verify closed-form analytic backward formula matches autograd
+    p2 = p_ref.detach().transpose(0, 1).reshape(16, 4 * 64)
+    ang = p2.unsqueeze(-1) * sigreg_ref.t
+    diff_c = ang.cos().mean(dim=0) - sigreg_ref.phi
+    mean_s = ang.sin().mean(dim=0)
+    grad_analytic = _sigreg_epps_pulley_analytic_backward(
+        p2, diff_c, mean_s, sigreg_ref.t, sigreg_ref.weights, torch.tensor(1.0)
+    )
+    assert torch.allclose(
+        grad_analytic, p_ref.grad.transpose(0, 1).reshape(16, 4 * 64), atol=1e-5
+    )
+
+    if torch.cuda.is_available() and HAS_TRITON:
+        p_cuda = p.detach().cuda().requires_grad_(True)
+        p_cuda_ref = p.detach().cuda().requires_grad_(True)
+        t_c, w_c, phi_c = sigreg_ref.t.cuda(), sigreg_ref.weights.cuda(), sigreg_ref.phi.cuda()
+        loss_triton = fused_sigreg_epps_pulley(p_cuda, t_c, w_c, phi_c, use_triton=True, uniform_step=sigreg_ref.dt)
+        loss_pt = fused_sigreg_epps_pulley(p_cuda_ref, t_c, w_c, phi_c, use_triton=False, uniform_step=sigreg_ref.dt)
+        assert torch.allclose(loss_triton, loss_pt, rtol=1e-4, atol=1e-4)
+        loss_triton.backward()
+        loss_pt.backward()
+        assert torch.allclose(p_cuda.grad, p_cuda_ref.grad, rtol=1e-4, atol=1e-4)
+
+
+def test_unwrapped_compiled_modules_restores_wrappers():
+    """Verify unwrapped_compiled_modules swaps out `_orig_mod` wrappers and restores them."""
+    from utils import unwrapped_compiled_modules
+
+    class FakeCompiled(nn.Module):
+        def __init__(self, orig: nn.Module):
+            super().__init__()
+            self._orig_mod = orig
+
+    inner = nn.Linear(4, 4)
+    wrapped = FakeCompiled(inner)
+    root = nn.Module()
+    root.layer = wrapped
+
+    with unwrapped_compiled_modules(root):
+        assert root.layer is inner
+    assert root.layer is wrapped

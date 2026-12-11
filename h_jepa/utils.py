@@ -1,10 +1,91 @@
+from contextlib import contextmanager
 import json
 import logging
 import threading
 import torch
+import torch.nn as nn
 from pathlib import Path
 from lightning.pytorch.callbacks import Callback
 from omegaconf import OmegaConf
+
+
+VALID_COMPILE_MODES = frozenset(
+    {"none", "default", "reduce-overhead", "max-autotune", "max-autotune-no-cudagraphs"}
+)
+
+
+def _maybe_compile_attr(parent: nn.Module, attr: str, *, mode: str, dynamic: bool) -> bool:
+    submod = getattr(parent, attr, None)
+    if not isinstance(submod, nn.Module) or isinstance(submod, nn.Identity):
+        return False
+    if hasattr(submod, "_orig_mod"):
+        return False
+    # CUDA-graph modes (reduce-overhead / max-autotune) conflict with dynamic sparse shapes.
+    effective_mode = "default" if (dynamic and mode in {"reduce-overhead", "max-autotune"}) else mode
+    setattr(parent, attr, torch.compile(submod, mode=effective_mode, dynamic=dynamic))
+    return True
+
+
+def compile_hjepa_model(world_model: nn.Module, mode: str = "default") -> int:
+    """Compile H-JEPA's compute-heavy leaf modules (encoders, projectors, predictors).
+
+    Compiles the actual `__call__` submodules rather than wrapping `ProjectedEncoder`
+    (whose `encode_info` bypasses `forward`) or `HJEPA` (preserving `get_level` and
+    clean checkpoint unwrapping via `unwrapped_compiled_modules`).
+    """
+    mode = str(mode or "none").lower()
+    if mode not in VALID_COMPILE_MODES:
+        raise ValueError(
+            f"Unsupported compile mode '{mode}'. Choose from {sorted(VALID_COMPILE_MODES)}"
+        )
+    if mode == "none" or not hasattr(torch, "compile"):
+        return 0
+
+    compiled = 0
+    for jepa in getattr(world_model, "jepas", [world_model]):
+        is_level1 = int(getattr(jepa, "level", 1)) == 1
+        enc = getattr(jepa, "encoder", None)
+        if enc is not None:
+            if hasattr(enc, "pixel_encoder") and hasattr(enc, "proprio_encoder"):
+                compiled += int(_maybe_compile_attr(enc.pixel_encoder, "encoder", mode=mode, dynamic=is_level1))
+                compiled += int(_maybe_compile_attr(enc.pixel_encoder, "projector", mode=mode, dynamic=is_level1))
+                compiled += int(_maybe_compile_attr(enc.proprio_encoder, "encoder", mode=mode, dynamic=is_level1))
+                compiled += int(_maybe_compile_attr(enc.proprio_encoder, "projector", mode=mode, dynamic=is_level1))
+                compiled += int(_maybe_compile_attr(enc, "projector", mode=mode, dynamic=is_level1))
+            else:
+                compiled += int(_maybe_compile_attr(enc, "encoder", mode=mode, dynamic=is_level1))
+                compiled += int(_maybe_compile_attr(enc, "projector", mode=mode, dynamic=is_level1))
+        compiled += int(_maybe_compile_attr(jepa, "predictor", mode=mode, dynamic=False))
+
+    logging.info(f"Compiled {compiled} H-JEPA submodules with torch.compile(mode='{mode}')")
+    return compiled
+
+
+@contextmanager
+def unwrapped_compiled_modules(root: nn.Module):
+    """Temporarily replace any `torch.compile` OptimizedModule children with their
+    underlying `_orig_mod` so `torch.save(model, path)` pickles cleanly and eager
+    planning eval does not trigger recompilation."""
+    swapped: list[tuple[nn.Module, str, nn.Module]] = []
+
+    def _visit(module: nn.Module) -> None:
+        for name, child in list(module._modules.items()):
+            if child is None:
+                continue
+            orig = getattr(child, "_orig_mod", None)
+            if isinstance(orig, nn.Module):
+                module._modules[name] = orig
+                swapped.append((module, name, child))
+                _visit(orig)
+            else:
+                _visit(child)
+
+    _visit(root)
+    try:
+        yield root
+    finally:
+        for parent, name, compiled_child in reversed(swapped):
+            parent._modules[name] = compiled_child
 
 
 def resolve_model_checkpoint_path(run_name: str, cache_dir: str | None):
@@ -154,7 +235,8 @@ class ModelObjectCallBack(Callback):
         if self._saved_final or not trainer.is_global_zero:
             return
         path = self.dirpath / f'{self.filename}_object.ckpt'
-        torch.save(pl_module.model, path)
+        with unwrapped_compiled_modules(pl_module.model):
+            torch.save(pl_module.model, path)
         self._saved_final = True
         logging.info(f'Saved final world model to {path}')
 
@@ -164,7 +246,8 @@ class ModelObjectCallBack(Callback):
         epoch = trainer.current_epoch + 1
         if epoch % self.epoch_interval == 0:
             path = self.dirpath / f'{self.filename}_epoch_{epoch}_object.ckpt'
-            torch.save(pl_module.model, path)
+            with unwrapped_compiled_modules(pl_module.model):
+                torch.save(pl_module.model, path)
             logging.info(f'Saved world model to {path}')
         if epoch == trainer.max_epochs:
             self._save_final(trainer, pl_module)
@@ -271,12 +354,13 @@ class PlanningEvalCallback(Callback):
             (module, module.training) for module in pl_module.model.modules()
         ]
         try:
-            pl_module.model.eval()
-            metrics = run_planning_eval(
-                cfg,
-                model=pl_module.model,
-                results_dir=self.run_dir / self.output_subdir / f"epoch_{epoch:04d}",
-            )
+            with unwrapped_compiled_modules(pl_module.model):
+                pl_module.model.eval()
+                metrics = run_planning_eval(
+                    cfg,
+                    model=pl_module.model,
+                    results_dir=self.run_dir / self.output_subdir / f"epoch_{epoch:04d}",
+                )
         finally:
             for module, was_training in module_states:
                 module.train(was_training)

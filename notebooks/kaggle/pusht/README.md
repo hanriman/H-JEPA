@@ -16,7 +16,13 @@ Notebook: [`pusht_10k_benchmark.ipynb`](pusht_10k_benchmark.ipynb)
    - **Smoke test:** `VARIANTS = ["baseline", "ln_sadl"]`, `MAX_EPOCHS = 1`, `EVAL_EPISODES = 10`
    - **Parallel sessions (12h limit):** Run one variant per Kaggle notebook copy (e.g. `VARIANTS = ["baseline"]`, `["ln"]`, `["sadl"]`, `["ln_sadl"]`) with `MAX_EPOCHS = 5`, then collect the saved `/kaggle/working/ckpts/pusht_10k/` outputs to aggregate with `summarize_fourroom_benchmark.py --env pusht_10k`.
 
-## Disk & Precision Notes
+## Disk, Speed & Precision Notes
+- Kaggle dependencies install via `uv pip install --system` for fast startup.
 - Datasets stream directly into `/tmp/hjepa_data` (avoiding `/kaggle/working`'s 20 GiB quota); `/tmp/hjepa_data/ckpts` is symlinked to `/kaggle/working/ckpts`.
-- Precision auto-selects `16-mixed` on T4/P100 and `bf16-mixed` on Ampere+/Hopper GPUs.
+- Precision auto-selects `16-mixed` on T4/P100 and `bf16-mixed` on Ampere+/Hopper GPUs (`L4`+ also auto-enables `torch.compile(mode="default")` and fused Triton `SIGReg`).
 - `SDL_VIDEODRIVER=dummy` is set automatically for headless pygame rendering.
+
+## Local Testing (`uv`)
+```bash
+uv run --python 3.11 pytest h_jepa/tests/test_benchmark_components.py -v
+```
